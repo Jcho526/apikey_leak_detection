@@ -21,6 +21,11 @@ from aiohttp import ClientTimeout, TCPConnector
 # 配置参数
 # ==========================================
 DEFAULT_TOKENS = (
+    "REDACTED_SECRET",
+    "REDACTED_SECRET",
+    # "REDACTED_GITHUB_PAT_3",
+    "REDACTED_SECRET",
+    "REDACTED_SECRET",
     "REDACTED_SECRET"
 )
 
@@ -28,8 +33,13 @@ DEFAULT_TOKENS = (
 DEFAULT_LOG_WEBHOOK = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=REDACTED_WECOM_KEY_1"
 DEFAULT_ALERT_WEBHOOK = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=REDACTED_WECOM_KEY_2"
 
-GITHUB_TOKENS_ENV = os.getenv("GITHUB_TOKENS", DEFAULT_TOKENS)
-GITHUB_TOKENS = [t.strip() for t in GITHUB_TOKENS_ENV.split(",") if t.strip()]
+GITHUB_TOKENS_ENV = os.getenv("GITHUB_TOKENS", "")
+if GITHUB_TOKENS_ENV.strip():
+    # 环境变量存在时支持逗号 / 换行 / 空格分隔
+    GITHUB_TOKENS = [t.strip() for t in re.split(r"[,\s]+", GITHUB_TOKENS_ENV) if t.strip()]
+else:
+    # 未配置环境变量时使用默认令牌池（tuple，无需 split）
+    GITHUB_TOKENS = [t.strip() for t in DEFAULT_TOKENS if t.strip()]
 WECOM_LOG_WEBHOOK = os.getenv("WECOM_LOG_WEBHOOK", DEFAULT_LOG_WEBHOOK)
 WECOM_ALERT_WEBHOOK = os.getenv("WECOM_ALERT_WEBHOOK", DEFAULT_ALERT_WEBHOOK)
 
