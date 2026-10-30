@@ -21,12 +21,12 @@ from aiohttp import ClientTimeout, TCPConnector
 # 配置参数
 # ==========================================
 DEFAULT_TOKENS = (
-    "REDACTED_SECRET",
-    "REDACTED_SECRET",
+    "REDACTED_GITHUB_PAT_1",
+    "REDACTED_GITHUB_PAT_2",
     # "REDACTED_GITHUB_PAT_3",
-    "REDACTED_SECRET",
-    "REDACTED_SECRET",
-    "REDACTED_SECRET"
+    "REDACTED_GITHUB_PAT_4",
+    "REDACTED_GHP",
+    "REDACTED_GITHUB_PAT_5"
 )
 
 # ---- 双 Webhook 配置 ----
