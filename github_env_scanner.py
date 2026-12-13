@@ -108,7 +108,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-DATA_DIR = "/data" if os.path.exists("/data") else "."
+# 数据目录优先级：环境变量 > /data（容器内）> ./data（裸机）
+DATA_DIR = (os.getenv("DSSCAN_DATA_DIR", "").strip()
+            or ("/data" if os.path.exists("/data") else "./data"))
+os.makedirs(DATA_DIR, exist_ok=True)
 SEEN_KEYS_FILE = os.path.join(DATA_DIR, "seen_keys.json")
 SEEN_REPOS_FILE = os.path.join(DATA_DIR, "seen_repos.json")
 SENT_ALERTS_FILE = os.path.join(DATA_DIR, "sent_alerts.json")
@@ -700,6 +703,8 @@ class DeepSeekScanner:
                 )
             else:
                 logger.info(f"ℹ️ 该有效 Key 已在历史中报警过，跳过重复推送: {key[:8]}...")
+        else:
+            logger.info(f"✗ 无效 Key: {key[:8]}...{key[-4:]} ({balance})")
         return valid
 
     async def process_repo(self, repo):
