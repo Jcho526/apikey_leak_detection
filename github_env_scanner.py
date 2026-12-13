@@ -975,7 +975,17 @@ class DeepSeekScanner:
 
         每轮轮换一个 pattern，避免一次打满 10/min 配额。
         """
-        pattern = CODE_SEARCH_PATTERNS[self.stats["rounds"] % len(CODE_SEARCH_PATTERNS)]
+        # 每轮跑 N 个 pattern：22 个 pattern 轮转一圈要 22 轮（约 2 小时），
+        # 太慢。改成每轮跑 3 个，一圈 7-8 轮（约 40 分钟）。
+        n = len(CODE_SEARCH_PATTERNS)
+        start = (self.stats["rounds"] * 3) % n
+        picked = [CODE_SEARCH_PATTERNS[(start + i) % n] for i in range(3)]
+        all_found = []
+        for pattern in picked:
+            all_found.extend(await self._code_search_one(pattern))
+        return all_found
+
+    async def _code_search_one(self, pattern):
 
         # 每个 pattern 独立记页码，每轮往后翻一页。
         # 原因：GitHub 结果顺序稳定，永远取 page=1 的话，
