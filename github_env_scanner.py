@@ -91,66 +91,70 @@ MAX_FILE_SIZE = 500_000
 #
 # 格式：keyword -> (max_stars, days)
 KEYWORD_PROFILES = {
-    # —— 精确词：可以放宽 star，信号强 ——
-    "DEEPSEEK_API_KEY":  (100, 7),
-    "DEEPSEEK_KEY":      (100, 7),
-    "deepseek_api":      (100, 7),
-    "sk-deepseek":       (100, 7),
-    # —— 专用词：中等宽度 ——
-    "deepseek-api":      (50, 14),
-    "deepseek-free-api": (50, 14),
-    "deepseek-r1":       (30, 14),
-    "deepseek-v3":       (30, 14),
-    "deepseek-chat":     (30, 14),
-    "deepseek-coder":    (30, 14),
-    # —— 泛词：保持窄，避免噪音 ——
-    "deepseek":          (20, 30),
-    # —— 生态词：更窄，长尾兜底 ——
-    "dify":              (20, 30),
-    "one-api":           (20, 30),
-    "fastgpt":           (20, 30),
-    "openai-compatible": (20, 30),
-    "llm-api":           (20, 30),
-    "langchain":         (20, 30),
-    "llamaindex":        (20, 30),
-    "rag-demo":          (20, 30),
-    "gpt-wrapper":       (20, 30),
-    "chatgpt-clone":     (20, 30),
-    "oneapi":            (20, 30),
+    # ============================================================
+    # 监控窗口：只盯最近 push 过的仓库
+    # ============================================================
+    # pushed:> 指的是仓库最后一次 push 的时间。窗口越短，
+    # 同一批仓库被重复扫的次数越少，单位配额的产出越高。
+    # 跟踪"新泄漏"用 1-3 天足够，老仓库让代码搜索的历史页去补。
+    #
+    # 格式：keyword -> (max_stars, days)
 
-    # —— 跨厂商生态（C 方案）：这类项目常同时配置多家 API，
-    #    .env 里 deepseek key 和 openai/anthropic key 并排出现 ——
-    "openai-proxy":      (20, 14),
-    "openai-forward":    (20, 14),
-    "llm-gateway":       (20, 14),
-    "api-proxy":         (10, 14),
-    "model-router":      (10, 14),
-    "ai-gateway":        (20, 14),
-    "chatbot-ui":        (10, 30),
-    "nextchat":          (10, 30),
-    "lobe-chat":         (10, 30),
-    "cherry-studio":     (10, 30),
-    "anythingllm":       (10, 30),
-    "open-webui":        (10, 30),
+    # —— 精确词：1 天窗口，专追新提交 ——
+    "DEEPSEEK_API_KEY":  (100, 1),
+    "DEEPSEEK_KEY":      (100, 1),
+    "deepseek_api":      (100, 1),
+    "sk-deepseek":       (100, 1),
+    "deepseek-api":      (100, 1),
+    "deepseek-free-api": (100, 1),
 
-    # —— 泛词（原版有，我上一版砍掉了，现在加回）——
-    # 这类词搜索量大、信噪比低，但小白项目恰恰藏在这种大池子里。
-    # 命中率低不代表产出低——总量上去了绝对值就上去了。
-    "agent":             (20, 14),
-    "ai-agent":          (20, 14),
-    "ai-chatbot":        (20, 30),
-    "chat-bot":          (20, 30),
-    "ai-tool":           (20, 30),
-    "genai":             (20, 30),
-    "auto-gpt":          (10, 30),
-    "ai-tutorial":       (20, 30),
-    "prompt-engineering":(20, 30),
-    "autonomous-agent":  (20, 30),
-    "deepseek-ai":       (30, 14),
-    # —— 中文圈/国内项目常见命名 ——
-    "deepseek-chat-web": (20, 30),
-    "deepseek-mcp":      (20, 14),
-    "deepseek-ollama":   (20, 30),
+    # —— 专用词：2 天 ——
+    "deepseek-r1":       (50, 2),
+    "deepseek-v3":       (50, 2),
+    "deepseek-chat":     (50, 2),
+    "deepseek-coder":    (50, 2),
+    "deepseek-ai":       (50, 2),
+    "deepseek-mcp":      (50, 2),
+
+    # —— 泛词：3 天（量大，缩太短会空跑）——
+    "deepseek":          (20, 3),
+    "agent":             (20, 3),
+    "ai-agent":          (20, 3),
+    "ai-chatbot":        (20, 3),
+    "chat-bot":          (20, 3),
+    "ai-tool":           (20, 3),
+    "genai":             (20, 3),
+    "auto-gpt":          (20, 3),
+    "ai-tutorial":       (20, 3),
+    "prompt-engineering":(20, 3),
+    "autonomous-agent":  (20, 3),
+    "deepseek-chat-web": (20, 3),
+    "deepseek-ollama":   (20, 3),
+
+    # —— 生态词：3 天 ——
+    "dify":              (20, 3),
+    "one-api":           (20, 3),
+    "fastgpt":           (20, 3),
+    "openai-compatible": (20, 3),
+    "llm-api":           (20, 3),
+    "langchain":         (20, 3),
+    "llamaindex":        (20, 3),
+    "rag-demo":          (20, 3),
+    "gpt-wrapper":       (20, 3),
+    "chatgpt-clone":     (20, 3),
+    "oneapi":            (20, 3),
+    "openai-proxy":      (20, 3),
+    "openai-forward":    (20, 3),
+    "llm-gateway":       (20, 3),
+    "api-proxy":         (20, 3),
+    "model-router":      (20, 3),
+    "ai-gateway":        (20, 3),
+    "chatbot-ui":        (20, 3),
+    "nextchat":          (20, 3),
+    "lobe-chat":         (20, 3),
+    "cherry-studio":     (20, 3),
+    "anythingllm":       (20, 3),
+    "open-webui":        (20, 3),
 }
 
 # 服务端搜索直出关键词：不要仓库遍历，走 code search 直接找文件（B 方案用）
@@ -1013,23 +1017,47 @@ class DeepSeekScanner:
 
         每轮轮换一个 pattern，避免一次打满 10/min 配额。
         """
-        # 每轮跑 N 个 pattern：22 个 pattern 轮转一圈要 22 轮（约 2 小时），
-        # 太慢。改成每轮跑 3 个，一圈 7-8 轮（约 40 分钟）。
+        # 抓新优于补旧：
+        #   page 1 = GitHub 按相关度排序的第一页，新泄漏大概率落在这里。
+        #   历史页靠游标慢慢补，但优先级低于 page 1。
+        #
+        # 每轮流程：
+        #   1) 所有 pattern 的 page 1 各扫一次（追新）
+        #   2) 再挑 2 个 pattern 翻一张历史页（补旧）
         n = len(CODE_SEARCH_PATTERNS)
-        start = (self.stats["rounds"] * 3) % n
-        picked = [CODE_SEARCH_PATTERNS[(start + i) % n] for i in range(3)]
         all_found = []
-        for pattern in picked:
+
+        # ① 追新：本轮挑 4 个 pattern 扫 page 1
+        #    轮转起点按轮次推进，保证 48 个关键词的全集都会被覆盖到
+        start = (self.stats["rounds"] * 2) % n
+        fresh = [CODE_SEARCH_PATTERNS[(start + i) % n] for i in range(4)]
+        for pattern in fresh:
+            all_found.extend(await self._code_search_one(pattern, force_page=1))
+
+        # ② 补旧：挑 2 个 pattern 翻历史页（从游标继续）
+        hist_start = (self.stats["rounds"] * 3) % n
+        hist = [CODE_SEARCH_PATTERNS[(hist_start + i) % n] for i in range(2)]
+        for pattern in hist:
             all_found.extend(await self._code_search_one(pattern))
+
         return all_found
 
-    async def _code_search_one(self, pattern):
+    async def _code_search_one(self, pattern, force_page=None):
+        """扫单个 pattern 的一页。
 
-        # 每个 pattern 独立记页码，每轮往后翻一页。
-        # 原因：GitHub 结果顺序稳定，永远取 page=1 的话，
-        # 同一批 100 条会反复扫，剩下的一直扫不到（实测 631 条只覆盖前 100）。
-        page = self._code_page.get(pattern, 1)
-        logger.info(f"🔬 代码搜索: {pattern}  (page {page})")
+        force_page=1 时强制扫第一页（追新），且不推进历史游标。
+        force_page=None 时按游标翻历史页（补旧）。
+
+        为什么要分开：GitHub 结果顺序稳定，只翻历史页会错过新出现的泄漏；
+        只扫 page 1 则永远覆盖不到第 100 条以后。两个都要。
+        """
+        if force_page is not None:
+            page = force_page
+            tag = "新"
+        else:
+            page = self._code_page.get(pattern, 1)
+            tag = "史"
+        logger.info(f"🔬 [{tag}] {pattern}  (page {page})")
         try:
             data = await self.client.search_code(pattern, page=page)
         except Exception as e:
@@ -1041,9 +1069,10 @@ class DeepSeekScanner:
         total = data.get("total_count", 0)
         items = data.get("items") or []
         max_page = max(1, min((total + SEARCH_PER_PAGE - 1) // SEARCH_PER_PAGE, 10))
-        # 到末页回绕到第 1 页，形成循环覆盖
-        self._code_page[pattern] = page + 1 if page < max_page else 1
-        self._save_code_page()
+        # 只有历史页才推进游标，追新的 page 1 不参与
+        if force_page is None:
+            self._code_page[pattern] = page + 1 if page < max_page else 1
+            self._save_code_page()
         logger.info(f"    命中 {total} 条结果，本页 {len(items)} 个 (共 {max_page} 页)")
 
         found = []
