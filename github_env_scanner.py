@@ -111,11 +111,11 @@ KEYWORD_PROFILES = {
     "fastgpt":           (20, 30),
     "openai-compatible": (20, 30),
     "llm-api":           (20, 30),
-    "langchain":         (10, 30),
-    "llamaindex":        (10, 30),
-    "rag-demo":          (10, 30),
-    "gpt-wrapper":       (10, 30),
-    "chatgpt-clone":     (10, 30),
+    "langchain":         (20, 30),
+    "llamaindex":        (20, 30),
+    "rag-demo":          (20, 30),
+    "gpt-wrapper":       (20, 30),
+    "chatgpt-clone":     (20, 30),
     "oneapi":            (20, 30),
 
     # —— 跨厂商生态（C 方案）：这类项目常同时配置多家 API，
@@ -132,6 +132,25 @@ KEYWORD_PROFILES = {
     "cherry-studio":     (10, 30),
     "anythingllm":       (10, 30),
     "open-webui":        (10, 30),
+
+    # —— 泛词（原版有，我上一版砍掉了，现在加回）——
+    # 这类词搜索量大、信噪比低，但小白项目恰恰藏在这种大池子里。
+    # 命中率低不代表产出低——总量上去了绝对值就上去了。
+    "agent":             (20, 14),
+    "ai-agent":          (20, 14),
+    "ai-chatbot":        (20, 30),
+    "chat-bot":          (20, 30),
+    "ai-tool":           (20, 30),
+    "genai":             (20, 30),
+    "auto-gpt":          (10, 30),
+    "ai-tutorial":       (20, 30),
+    "prompt-engineering":(20, 30),
+    "autonomous-agent":  (20, 30),
+    "deepseek-ai":       (30, 14),
+    # —— 中文圈/国内项目常见命名 ——
+    "deepseek-chat-web": (20, 30),
+    "deepseek-mcp":      (20, 14),
+    "deepseek-ollama":   (20, 30),
 }
 
 # 服务端搜索直出关键词：不要仓库遍历，走 code search 直接找文件（B 方案用）
@@ -182,6 +201,10 @@ TIER2_KEYWORDS = [
     "openai-proxy", "openai-forward", "llm-gateway", "api-proxy",
     "model-router", "ai-gateway", "chatbot-ui", "nextchat",
     "lobe-chat", "cherry-studio", "anythingllm", "open-webui",
+    "agent", "ai-agent", "ai-chatbot", "chat-bot", "ai-tool",
+    "genai", "auto-gpt", "ai-tutorial", "prompt-engineering",
+    "autonomous-agent", "deepseek-ai",
+    "deepseek-chat-web", "deepseek-mcp", "deepseek-ollama",
 ]
 
 AI_KEYWORDS = list(KEYWORD_PROFILES.keys())
@@ -1046,14 +1069,10 @@ class DeepSeekScanner:
                         return h, content
                 return h, None
 
-        # 模板/示例文件直接跳过：filename:.env 是前缀匹配，
-        # 会命中 .env.example / .env_example / .env.template，这些里面全是占位符
-        EXAMPLE_FILE = re.compile(
-            r'(\.example$|\.sample$|\.template$|\.dist$|_example$|example\.|'
-            r'sample\.|template\.|/example/|/sample/|/demo/|/tests?/|'
-            r'\btest_|_test_|\btests?\b)',
-            re.IGNORECASE)
-        hits = [h for h in hits if not EXAMPLE_FILE.search(h["path"])]
+        # 不做文件名过滤。
+        # 原因：大量小白项目把真 key 写进 .env.example / config.example 后
+        # 直接 commit，这类恰恰是真实泄漏的高发区。文件名猜不出来内容真假，
+        # 真假交给下面的 key 级过滤器（占位符正则 + 熵 + 假串匹配 + 实际验证）。
 
         results = await asyncio.gather(*[one(h) for h in hits], return_exceptions=True)
         n_keys = 0
