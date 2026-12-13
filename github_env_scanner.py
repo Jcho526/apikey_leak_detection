@@ -408,9 +408,10 @@ class AsyncGitHubClient:
                     status = resp.status
 
                     # 日志分级：
-                    #   200 正常请求 -> DEBUG（否则每扫一个仓库刷一行，业务日志全被淹）
-                    #   非 200      -> WARNING（限流/异常必须看见）
-                    #   每 100 次成功请求打一条 INFO 心跳，方便确认还活着
+                    #   200            -> DEBUG（每扫一个仓库一行，会淹掉业务日志）
+                    #   404/409/451    -> DEBUG（已删/空仓库/下架，正常现象，量很大）
+                    #   401/403/429/5xx -> WARNING（限流和异常必须看见）
+                    #   每 100 次成功请求打一条 INFO 心跳，确认还活着
                     short_url = url.split("?")[0][-60:]
                     if status == 200:
                         self._ok_count = getattr(self, "_ok_count", 0) + 1
@@ -421,6 +422,9 @@ class AsyncGitHubClient:
                                 f"跳过 {skip} 次, remaining={remaining}")
                         else:
                             logger.debug(f"[200] remaining={remaining} | {short_url}")
+                    elif status in (404, 409, 451):
+                        self._skip_count = getattr(self, "_skip_count", 0) + 1
+                        logger.debug(f"[{status}] 跳过 {short_url}")
                     else:
                         logger.warning(f"[{status}] remaining={remaining} | {short_url}")
 
@@ -452,8 +456,6 @@ class AsyncGitHubClient:
                         # 404 仓库已删/私密；409 空仓库（无 commit）；
                         # 451 DMCA 下架。都是正常现象，不是错误，不打警告。
                         await self.token_pool.update(token, state, resp.headers, success=True)
-                        self._skip_count = getattr(self, "_skip_count", 0) + 1
-                        logger.debug(f"[{status}] 跳过 {short_url}")
                         return None
 
                     else:
