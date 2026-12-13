@@ -62,6 +62,8 @@ MAX_SEARCH_PAGES = 4               # 适当减少页数
 
 # 关键词之间主动间隔（秒），进一步保护 Search 配额
 KEYWORD_SEARCH_INTERVAL = 1.8
+# 代码搜索 10 次/分钟上限，留余量
+CODE_SEARCH_INTERVAL = 6.5
 
 # 进度推送间隔
 PROGRESS_REPO_INTERVAL = 5
@@ -115,7 +117,38 @@ KEYWORD_PROFILES = {
     "gpt-wrapper":       (10, 30),
     "chatgpt-clone":     (10, 30),
     "oneapi":            (20, 30),
+
+    # —— 跨厂商生态（C 方案）：这类项目常同时配置多家 API，
+    #    .env 里 deepseek key 和 openai/anthropic key 并排出现 ——
+    "openai-proxy":      (20, 14),
+    "openai-forward":    (20, 14),
+    "llm-gateway":       (20, 14),
+    "api-proxy":         (10, 14),
+    "model-router":      (10, 14),
+    "ai-gateway":        (20, 14),
+    "chatbot-ui":        (10, 30),
+    "nextchat":          (10, 30),
+    "lobe-chat":         (10, 30),
+    "cherry-studio":     (10, 30),
+    "anythingllm":       (10, 30),
+    "open-webui":        (10, 30),
 }
+
+# 服务端搜索直出关键词：不要仓库遍历，走 code search 直接找文件（B 方案用）
+# 这些 token 在源码里几乎只会出现在"配置了 key"的上下文
+CODE_SEARCH_PATTERNS = [
+    # 精确的 key 赋值形态，命中即有真 key 的可能
+    '"DEEPSEEK_API_KEY=sk-"',
+    '"DEEPSEEK_API_KEY" "sk-"',
+    '"api.deepseek.com" "sk-"',
+    '"base_url" "api.deepseek.com" "api_key"',
+    '"deepseek" "api_key" "sk-" filename:.env',
+    '"deepseek" "sk-" extension:env',
+    '"DEEPSEEK_KEY=sk-"',
+    '"sk-" "deepseek" language:Python',
+    '"sk-" "deepseek" language:JavaScript',
+    '"sk-" "deepseek" language:TypeScript',
+]
 
 # TIER1 = 精确词 + 专用词（高信噪比，快扫用）
 TIER1_KEYWORDS = [
@@ -129,6 +162,9 @@ TIER2_KEYWORDS = [
     "dify", "one-api", "fastgpt", "openai-compatible",
     "llm-api", "langchain", "llamaindex", "rag-demo",
     "gpt-wrapper", "chatgpt-clone", "oneapi",
+    "openai-proxy", "openai-forward", "llm-gateway", "api-proxy",
+    "model-router", "ai-gateway", "chatbot-ui", "nextchat",
+    "lobe-chat", "cherry-studio", "anythingllm", "open-webui",
 ]
 
 AI_KEYWORDS = list(KEYWORD_PROFILES.keys())
@@ -154,6 +190,7 @@ SENT_ALERTS_FILE = os.path.join(DATA_DIR, "sent_alerts.json")
 SEEN_KEYS_JSONL = os.path.join(DATA_DIR, "seen_keys.jsonl")
 SEEN_REPOS_JSONL = os.path.join(DATA_DIR, "seen_repos.jsonl")
 SENT_ALERTS_JSONL = os.path.join(DATA_DIR, "sent_alerts.jsonl")
+SEEN_FILES_JSONL = os.path.join(DATA_DIR, "seen_files.jsonl")
 
 TARGET_EXTS = (
     '.py', '.js', '.json', '.env', '.yml', '.yaml', '.txt', '.ts',
@@ -410,6 +447,28 @@ class AsyncGitHubClient:
                 await asyncio.sleep(KEYWORD_SEARCH_INTERVAL + random.uniform(0.1, 0.4))
                 return result
 
+    async def search_code(self, query, page=1):
+        """GitHub 代码搜索（B 方案）。
+
+        与仓库搜索的区别：
+          - 直接返回命中文件，不用 get_tree 遍历，省 core 配额
+          - 配额更紧：10 次/分钟（认证态）
+          - 单查询最多 1000 条结果，靠分片查询覆盖
+
+        Accept 用 text-match 可以拿到高亮片段，但那是额外开销，
+        这里只需要文件路径和 repo，用普通 JSON 即可。
+        """
+        url = (
+            f"https://api.github.com/search/code"
+            f"?q={quote(query)}&per_page={SEARCH_PER_PAGE}&page={page}"
+        )
+        async with self._sem_search:
+            async with self._search_lock:
+                result = await self._request(url, is_search=True)
+                # 代码搜索配额更紧张，间隔拉长
+                await asyncio.sleep(CODE_SEARCH_INTERVAL + random.uniform(0.2, 0.6))
+                return result
+
     async def get_tree(self, owner, repo, branch):
         url = f"https://api.github.com/repos/{owner}/{repo}/git/trees/{branch}?recursive=1"
         async with self._sem_repo:
@@ -581,6 +640,8 @@ class DeepSeekScanner:
         self.seen_keys = self._load_json_set(SEEN_KEYS_FILE) | self._load_jsonl_set(SEEN_KEYS_JSONL)
         self.seen_repos = self._load_json_set(SEEN_REPOS_FILE) | self._load_jsonl_set(SEEN_REPOS_JSONL)
         self.sent_alerts = self._load_json_set(SENT_ALERTS_FILE) | self._load_jsonl_set(SENT_ALERTS_JSONL)
+        # 代码搜索的文件级去重（blob sha）
+        self.seen_files = self._load_jsonl_set(SEEN_FILES_JSONL)
         self.time_threshold = (datetime.now(timezone.utc) - timedelta(days=30)).strftime('%Y-%m-%dT%H:%M:%SZ')
         self.stats = {"keys_found": 0, "keys_valid": 0, "repos_scanned": 0, "rounds": 0}
         self._file_lock = asyncio.Lock()
@@ -588,10 +649,11 @@ class DeepSeekScanner:
         self._keys_fp = self._open_append(SEEN_KEYS_JSONL)
         self._repos_fp = self._open_append(SEEN_REPOS_JSONL)
         self._alerts_fp = self._open_append(SENT_ALERTS_JSONL)
+        self._files_fp = self._open_append(SEEN_FILES_JSONL)
 
     def close(self):
         """退出时 flush 并关闭追加句柄，确保不丢最后几条记录。"""
-        for fp in (self._keys_fp, self._repos_fp, self._alerts_fp):
+        for fp in (self._keys_fp, self._repos_fp, self._alerts_fp, self._files_fp):
             try:
                 if fp:
                     fp.flush()
@@ -814,12 +876,104 @@ class DeepSeekScanner:
                 break
         return keyword, all_repos
 
+    async def _code_search_pass(self):
+        """B 方案：直接走代码搜索，把命中文件塞进扫描队列。
+
+        与仓库搜索互补：
+          - 仓库搜索：按关键词找项目，再遍历文件（覆盖面广，配额贵）
+          - 代码搜索：按内容找文件（精准，配额更紧但直接命中）
+
+        每轮轮换一个 pattern，避免一次打满 10/min 配额。
+        """
+        pattern = CODE_SEARCH_PATTERNS[self.stats["rounds"] % len(CODE_SEARCH_PATTERNS)]
+        logger.info(f"🔬 代码搜索: {pattern}")
+        try:
+            data = await self.client.search_code(pattern, page=1)
+        except Exception as e:
+            logger.error(f"代码搜索异常: {e}")
+            return []
+        if not data or "items" not in data:
+            return []
+
+        total = data.get("total_count", 0)
+        items = data.get("items") or []
+        logger.info(f"    命中 {total} 条结果，取前 {len(items)} 个文件")
+
+        found = []
+        for it in items:
+            repo = (it.get("repository") or {})
+            full_name = repo.get("full_name")
+            path = it.get("path")
+            sha = it.get("sha")
+            if not full_name or not path:
+                continue
+            # 复用 seen_repos 去重的是仓库，这里文件级去重用 sha
+            if sha and sha in self.seen_files:
+                continue
+            if sha:
+                self.seen_files.add(sha)
+                self._append_jsonl(self._files_fp, sha)
+            found.append({
+                "repo": full_name,
+                "path": path,
+                "sha": sha,
+                "html_url": it.get("html_url", ""),
+            })
+        return found
+
+    async def _scan_code_search_hits(self, hits):
+        """扫描代码搜索命中的单个文件（不走整仓遍历）。"""
+        if not hits:
+            return 0
+        sem = asyncio.Semaphore(MAX_FILE_SCAN_CONCURRENT)
+
+        async def one(h):
+            async with sem:
+                owner, _, name = h["repo"].partition("/")
+                # 代码搜索不给 branch，用 default 试 main/master
+                for br in ("main", "master"):
+                    content = await self.client.fetch_file(owner, name, br, h["path"])
+                    if content:
+                        return h, content
+                return h, None
+
+        results = await asyncio.gather(*[one(h) for h in hits], return_exceptions=True)
+        n_keys = 0
+        for r in results:
+            if isinstance(r, Exception):
+                continue
+            h, content = r
+            if not content:
+                continue
+            for raw_key in DEEPSEEK_KEY_RE.findall(content):
+                key = raw_key.strip()
+                if SKIP_KEY_PATTERNS.search(key) or FAKE_KEY_PATTERNS.search(key):
+                    continue
+                if not key_entropy_ok(key):
+                    continue
+                if key in self.seen_keys:
+                    continue
+                self.seen_keys.add(key)
+                n_keys += 1
+                owner, _, name = h["repo"].partition("/")
+                await self._verify_and_report(owner, name, h["path"], key)
+        return n_keys
+
     async def run_once(self):
         self.stats["rounds"] += 1
         round_num = self.stats["rounds"]
         round_start = time.time()
         logger.info(f"═══ 第 {round_num} 轮扫描开始 ═══")
         logger.info(f"Token 状态: {self.client.token_pool.status_summary()}")
+
+        # B 方案：每轮先跑一次代码搜索
+        try:
+            code_hits = await self._code_search_pass()
+            if code_hits:
+                n = await self._scan_code_search_hits(code_hits)
+                logger.info(f"🔬 代码搜索扫描: {len(code_hits)} 文件, 新增 key {n} 个")
+        except Exception as e:
+            logger.error(f"代码搜索流程异常: {e}")
 
         # 顺序搜索关键词（配合内部间隔），更稳
         all_repos = {}
