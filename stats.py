@@ -95,7 +95,8 @@ def collect():
     rounds_done = sum(1 for l in lines if "轮完成" in l)
     rounds_start = sum(1 for l in lines if "轮扫描开始" in l)
     invalid_keys = sum(1 for l in lines if "无效 Key" in l)
-    valid_keys = sum(1 for l in lines if "有效 Key" in l)
+    unpaid_keys = sum(1 for l in lines if "欠费 Key" in l)
+    valid_keys = sum(1 for l in lines if "可用 Key" in l)
     code_search = sum(1 for l in lines if "代码搜索:" in l)
 
     svc = _service_info()
@@ -124,7 +125,8 @@ def collect():
             "rounds_started": rounds_start,
             "rounds_done": rounds_done,
             "code_searches": code_search,
-            "keys_valid": valid_keys,
+            "keys_usable": valid_keys,
+            "keys_unpaid": unpaid_keys,
             "keys_invalid": invalid_keys,
         },
         "by_day": {
@@ -163,8 +165,9 @@ def render_text(st):
     L.append(f"  启动轮次   {d['rounds_started']}")
     L.append(f"  完成轮次   {d['rounds_done']}")
     L.append(f"  代码搜索   {d['code_searches']} 次")
-    L.append(f"  验证有效   {d['keys_valid']}")
-    L.append(f"  验证无效   {d['keys_invalid']}")
+    L.append(f"  可用 Key   {d['keys_usable']}")
+    L.append(f"  欠费 Key   {d['keys_unpaid']}")
+    L.append(f"  无效 Key   {d['keys_invalid']}")
 
     if st["by_day"]["repos"]:
         L.append("")
@@ -188,9 +191,8 @@ def render_markdown(st):
         f"> 捕获 Key: **{t['keys']}** | 有效: **{t['alerts']}**",
         f"> 完成轮次: **{t['rounds']}**",
     ]
-    if d["keys_valid"] or d["keys_invalid"]:
-        lines.append(
-            f"> 近7天验证: ✅{d['keys_valid']} / ❌{d['keys_invalid']}")
+    lines.append(
+        f"> 近7天验证: ✅可用{d['keys_usable']} / 💰欠费{d['keys_unpaid']} / ❌无效{d['keys_invalid']}")
     return "\n".join(lines)
 
 

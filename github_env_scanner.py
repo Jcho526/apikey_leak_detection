@@ -533,25 +533,44 @@ class AsyncGitHubClient:
                             try:
                                 data = await resp.json()
                             except Exception:
-                                return True, "余额解析失败"
-                            return True, self._format_balance(data)
+                                return "usable", "余额解析失败"
+                            detail = self._format_balance(data)
+                            # 三态判定：可用 / 欠费 / 无效
+                            # 实测泄漏的 key 绝大多数是欠费状态——
+                            # 主人耗尽余额后不再关心，也就不清理仓库了
+                            if data.get("is_available") and not self._is_broke(data):
+                                return "usable", detail
+                            return "unpaid", detail
                         elif resp.status in (401, 403):
-                            return False, "无效"
+                            return "invalid", "无效"
                         elif resp.status == 402:
-                            # 402 = key 有效但欠费，仍算有效 key，值得告警
-                            return True, "欠费(is_available=false)"
+                            return "unpaid", "402 余额不足"
                         elif resp.status == 429:
                             # 频控，不是 key 的问题，重试一次
                             if attempt == 0:
                                 await asyncio.sleep(2.0)
                                 continue
-                            return False, "验证被频控"
+                            return "invalid", "验证被频控"
                 except Exception as e:
                     if attempt == 0:
                         await asyncio.sleep(1.5)
                         continue
                     logger.debug(f"验证 Key 异常: {e}")
-            return False, "无效"
+            return "invalid", "无效"
+
+    @staticmethod
+    def _is_broke(data):
+        """判断余额是否全部 <= 0。有任一币种余额 > 0 就算有钱。"""
+        infos = data.get("balance_infos") or []
+        if not infos:
+            return True
+        for info in infos:
+            try:
+                if float(info.get("total_balance", "0")) > 0:
+                    return False
+            except (TypeError, ValueError):
+                continue
+        return True
 
     @staticmethod
     def _format_balance(data):
@@ -811,30 +830,39 @@ class DeepSeekScanner:
         return all_keys
 
     async def _verify_and_report(self, owner, repo, filepath, key):
+        """验证并按三态处理：usable 告警 / unpaid 记录 / invalid 丢弃。
+
+        实测数据：泄漏的 key 里绝大多数是 unpaid（余额耗尽），
+        主人用完不再关心，仓库也就没清理。这类不推告警，否则群里全是噪音。
+        """
         # seen_keys 已在提取阶段占位，这里只做验证与落盘
-        valid, balance = await self.client.verify_key(key)
+        status, balance = await self.client.verify_key(key)
         self._append_jsonl(self._keys_fp, key)
         self.stats["keys_found"] += 1
         logger.info(f"🎯 捕获疑似 Key: {key[:8]}... 来源: {owner}/{repo}/{filepath}")
 
-        if valid:
+        if status == "usable":
             self.stats["keys_valid"] += 1
-            logger.warning(f"✅ 有效 Key! {key[:8]}...{key[-4:]} 余额: {balance}")
+            logger.warning(f"✅✅ 可用 Key! {key[:8]}...{key[-4:]} 余额: {balance}")
             if key not in self.sent_alerts:
                 self.sent_alerts.add(key)
                 self._append_jsonl(self._alerts_fp, key)
                 await self.client.send_alert(
-                    f"🚨 **DeepSeek Key 泄漏**\n"
-                    f"> **状态**: ✅ 有效 (余额: {balance})\n"
+                    f"🚨 **DeepSeek Key 泄漏（余额可用）**\n"
+                    f"> **余额**: {balance}\n"
                     f"> **仓库**: [{owner}/{repo}](https://github.com/{owner}/{repo})\n"
                     f"> **文件**: `{filepath}`\n"
                     f"> **凭证**: `{key}`"
                 )
             else:
-                logger.info(f"ℹ️ 该有效 Key 已在历史中报警过，跳过重复推送: {key[:8]}...")
+                logger.info(f"ℹ️ 已告警过，跳过: {key[:8]}...")
+        elif status == "unpaid":
+            self.stats.setdefault("keys_unpaid", 0)
+            self.stats["keys_unpaid"] += 1
+            logger.info(f"💰 欠费 Key: {key[:8]}...{key[-4:]} ({balance})")
         else:
             logger.info(f"✗ 无效 Key: {key[:8]}...{key[-4:]} ({balance})")
-        return valid
+        return status
 
     async def process_repo(self, repo):
         repo_id = repo["id"]
