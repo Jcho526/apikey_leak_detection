@@ -6,13 +6,14 @@ services:
     container_name: deepseek-scanner
     restart: always
     volumes:
-      # 持久化去重文件，重启/更新容器不会丢历史
+      # 持久化去重台账，重启/更新容器不会丢历史
       - ./data:/data
-    # 如果以后想用环境变量覆盖 Token / Webhook，可以在这里加
-    # environment:
-    #   - GITHUB_TOKENS=ghp_xxx,ghp_yyy
-    #   - WECOM_LOG_WEBHOOK=https://...
-    #   - WECOM_ALERT_WEBHOOK=https://...
+    env_file:
+      # 凭证从 .env 读取，不要写死在这里
+      # 参考 .env.example 创建 .env
+      - .env
+    environment:
+      - PYTHONUNBUFFERED=1
     logging:
       driver: "json-file"
       options:

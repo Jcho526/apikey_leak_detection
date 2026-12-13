@@ -1,0 +1,20 @@
+# 凭证
+.env
+
+# 运行时数据
+data/
+seen_keys.json
+seen_repos.json
+sent_alerts.json
+seen_keys.jsonl
+seen_repos.jsonl
+sent_alerts.jsonl
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# 备份/临时
+*.bak
+.DS_Store

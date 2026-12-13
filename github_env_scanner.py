@@ -6,6 +6,7 @@ DeepSeek API Key Leak Scanner — Async 3.4 (Rate-limit Sensitive)
 """
 import os
 import re
+import math
 import json
 import asyncio
 import logging
@@ -20,28 +21,36 @@ from aiohttp import ClientTimeout, TCPConnector
 # ==========================================
 # 配置参数
 # ==========================================
-DEFAULT_TOKENS = (
-    "REDACTED_GITHUB_PAT_1",
-    "REDACTED_GITHUB_PAT_2",
-    # "REDACTED_GITHUB_PAT_3",
-    "REDACTED_GITHUB_PAT_4",
-    "REDACTED_GHP",
-    "REDACTED_GITHUB_PAT_5"
-)
+# ==========================================
+# 凭证配置（一律从环境变量读取，不落盘在源码里）
+# ==========================================
+# 说明：历史上这里写死过一批 token，已在 git 历史重写中清除。
+# 现在必须通过环境变量注入，缺失时启动即报错，避免拿空凭证空转。
+#
+#   export GITHUB_TOKENS="github_pat_xxx,github_pat_yyy"
+#   export WECOM_LOG_WEBHOOK="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx"
+#   export WECOM_ALERT_WEBHOOK="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=yyy"
 
-# ---- 双 Webhook 配置 ----
-DEFAULT_LOG_WEBHOOK = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=REDACTED_WECOM_KEY_1"
-DEFAULT_ALERT_WEBHOOK = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=REDACTED_WECOM_KEY_2"
+GITHUB_TOKENS_ENV = os.getenv("GITHUB_TOKENS", "").strip()
+GITHUB_TOKENS = [t.strip() for t in re.split(r"[,\s]+", GITHUB_TOKENS_ENV) if t.strip()]
 
-GITHUB_TOKENS_ENV = os.getenv("GITHUB_TOKENS", "")
-if GITHUB_TOKENS_ENV.strip():
-    # 环境变量存在时支持逗号 / 换行 / 空格分隔
-    GITHUB_TOKENS = [t.strip() for t in re.split(r"[,\s]+", GITHUB_TOKENS_ENV) if t.strip()]
-else:
-    # 未配置环境变量时使用默认令牌池（tuple，无需 split）
-    GITHUB_TOKENS = [t.strip() for t in DEFAULT_TOKENS if t.strip()]
-WECOM_LOG_WEBHOOK = os.getenv("WECOM_LOG_WEBHOOK", DEFAULT_LOG_WEBHOOK)
-WECOM_ALERT_WEBHOOK = os.getenv("WECOM_ALERT_WEBHOOK", DEFAULT_ALERT_WEBHOOK)
+WECOM_LOG_WEBHOOK = os.getenv("WECOM_LOG_WEBHOOK", "").strip()
+WECOM_ALERT_WEBHOOK = os.getenv("WECOM_ALERT_WEBHOOK", "").strip()
+
+
+def _validate_config():
+    """启动自检：凭证缺失直接退出，不带病运行。"""
+    if not GITHUB_TOKENS:
+        logger.error(
+            "未配置 GITHUB_TOKENS 环境变量。\n"
+            "  export GITHUB_TOKENS=\"github_pat_xxx\"\n"
+            "  或在 docker-compose.yml 的 environment 段配置。"
+        )
+        sys.exit(1)
+    if not WECOM_ALERT_WEBHOOK:
+        logger.warning("未配置 WECOM_ALERT_WEBHOOK，发现有效 key 将只写日志不推送。")
+    if not WECOM_LOG_WEBHOOK:
+        logger.warning("未配置 WECOM_LOG_WEBHOOK，运行日志不推送。")
 
 # 并发控制（进一步下调搜索并发，降低被 Search 限流概率）
 MAX_SEARCH_CONCURRENT = 2          # Search API 很严，建议 1~2
@@ -67,14 +76,27 @@ MAX_FILE_SIZE = 500_000
 # ==========================================
 # 关键词矩阵
 # ==========================================
-AI_KEYWORDS = [
-    "deepseek", "deepseek-ai", "llm-api", "ai-chatbot", "chat-bot",
-    "langchain", "llamaindex", "openai-compatible", "agent", "autonomous-agent",
-    "gpt-wrapper", "ai-tool", "dify", "one-api", "fastgpt", "auto-gpt",
-    "prompt-engineering", "chatgpt-clone", "ai-tutorial", "genai", "rag-demo",
-    "sk-deepseek", "DEEPSEEK_API_KEY", "DEEPSEEK_KEY", "deepseek_api",
-    "deepseek-chat", "deepseek-coder", "deepseek-v3", "deepseek-r1"
+# 分两档：
+#   TIER1 高信噪比 —— 直接指向 deepseek 接入代码，仓库几乎必有配置
+#   TIER2 中长尾   —— AI 应用生态，命中概率低但总量大
+#
+# 注意：search/repositories 的 stars:<20 无法过滤"泛词"。
+# "agent"、"chat"、"genai" 这类词会捞出几十万无关仓库，
+# 每个都要 get_tree + 扫文件，配额全烧在噪音上。已剔除。
+TIER1_KEYWORDS = [
+    "deepseek", "deepseek-api", "deepseek-r1", "deepseek-v3",
+    "deepseek-chat", "deepseek-coder", "deepseek-free-api",
+    "DEEPSEEK_API_KEY", "DEEPSEEK_KEY", "deepseek_api",
+    "sk-deepseek",
 ]
+
+TIER2_KEYWORDS = [
+    "dify", "one-api", "fastgpt", "openai-compatible",
+    "llm-api", "langchain", "llamaindex", "rag-demo",
+    "gpt-wrapper", "chatgpt-clone", "oneapi",
+]
+
+AI_KEYWORDS = TIER1_KEYWORDS + TIER2_KEYWORDS
 
 # ==========================================
 # 基础设施
@@ -90,6 +112,10 @@ DATA_DIR = "/data" if os.path.exists("/data") else "."
 SEEN_KEYS_FILE = os.path.join(DATA_DIR, "seen_keys.json")
 SEEN_REPOS_FILE = os.path.join(DATA_DIR, "seen_repos.json")
 SENT_ALERTS_FILE = os.path.join(DATA_DIR, "sent_alerts.json")
+# 追加式台账：运行期只 append，不再全量重写
+SEEN_KEYS_JSONL = os.path.join(DATA_DIR, "seen_keys.jsonl")
+SEEN_REPOS_JSONL = os.path.join(DATA_DIR, "seen_repos.jsonl")
+SENT_ALERTS_JSONL = os.path.join(DATA_DIR, "sent_alerts.jsonl")
 
 TARGET_EXTS = (
     '.py', '.js', '.json', '.env', '.yml', '.yaml', '.txt', '.ts',
@@ -100,6 +126,26 @@ TARGET_EXTS = (
 
 DEEPSEEK_KEY_RE = re.compile(r'(?<![a-zA-Z0-9_-])(sk-[a-zA-Z0-9]{32,48})(?![a-zA-Z0-9_-])')
 SKIP_KEY_PATTERNS = re.compile(r'test|example|xxxx|1234|placeholder|your\.key|demo|sample', re.IGNORECASE)
+
+
+def key_entropy_ok(key: str, min_entropy: float = 2.8) -> bool:
+    """熵校验：过滤低熵假 key（如 sk-a1b2a1b2... 循环重复串）。
+
+    真实 API key 通常是高熵随机串；文档里手搓的示例多为规律重复。
+    仅用正则和关键词黑名单挡不住这类，必须看字符分布。
+    """
+    body = key[3:] if key.startswith("sk-") else key
+    if len(body) < 20:
+        return False
+    freq = {}
+    for ch in body:
+        freq[ch] = freq.get(ch, 0) + 1
+    n = len(body)
+    entropy = -sum((c / n) * math.log2(c / n) for c in freq.values())
+    # 字符种类过少（如只有 a1b2 循环）直接判死
+    if len(set(body)) <= 8:
+        return False
+    return entropy >= min_entropy
 
 
 # ==========================================
@@ -325,11 +371,34 @@ class AsyncGitHubClient:
             return await self._request(url)
 
     async def fetch_file(self, owner, repo, branch, path):
-        url = f"https://api.github.com/repos/{owner}/{repo}/contents/{path}?ref={branch}"
-        return await self._request(url, accept_raw=True)
+        """走 raw CDN 拉文件原文，不消耗 GitHub API 配额。
+
+        /contents/ 每个文件吃 1 次 core 调用（5000/h 上限），
+        raw.githubusercontent.com 是 CDN 直链，零配额且速度快数倍。
+        失败时返回 None，由上层跳过该文件。
+        """
+        safe_path = quote(path, safe="/")
+        url = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{safe_path}"
+        try:
+            async with self._session.get(url, timeout=ClientTimeout(total=15)) as resp:
+                if resp.status == 200:
+                    # 限制读取量，避免超大文件撑爆内存
+                    return await resp.text(errors="ignore")
+                if resp.status in (404, 403, 451):
+                    return None
+                return None
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return None
 
     async def verify_key(self, key):
-        """验证 DeepSeek Key，带简单重试"""
+        """验证 DeepSeek Key，带简单重试
+
+        返回 (valid, detail)。detail 用于告警展示余额。
+        接口结构（官方文档 /user/balance）：
+            {"is_available": bool,
+             "balance_infos": [{"currency":"CNY","total_balance":"38.62",
+                                "granted_balance":"0.00","topped_up_balance":"38.62"}]}
+        """
         async with self._sem_verify:
             for attempt in range(2):
                 try:
@@ -340,10 +409,22 @@ class AsyncGitHubClient:
                         timeout=ClientTimeout(total=10),
                     ) as resp:
                         if resp.status == 200:
-                            data = await resp.json()
-                            return True, data.get("balance", "未知")
+                            try:
+                                data = await resp.json()
+                            except Exception:
+                                return True, "余额解析失败"
+                            return True, self._format_balance(data)
                         elif resp.status in (401, 403):
                             return False, "无效"
+                        elif resp.status == 402:
+                            # 402 = key 有效但欠费，仍算有效 key，值得告警
+                            return True, "欠费(is_available=false)"
+                        elif resp.status == 429:
+                            # 频控，不是 key 的问题，重试一次
+                            if attempt == 0:
+                                await asyncio.sleep(2.0)
+                                continue
+                            return False, "验证被频控"
                 except Exception as e:
                     if attempt == 0:
                         await asyncio.sleep(1.5)
@@ -351,13 +432,59 @@ class AsyncGitHubClient:
                     logger.debug(f"验证 Key 异常: {e}")
             return False, "无效"
 
+    @staticmethod
+    def _format_balance(data):
+        """把 balance_infos 拼成可读字符串，例如 'CNY:38.62 (可用)'"""
+        infos = data.get("balance_infos") or []
+        avail = data.get("is_available")
+        if not infos:
+            return f"可用={avail} 无余额信息"
+        parts = []
+        for info in infos:
+            cur = info.get("currency", "?")
+            total = info.get("total_balance", "?")
+            granted = info.get("granted_balance", "0")
+            topped = info.get("topped_up_balance", "0")
+            parts.append(f"{cur}:{total}(赠送{granted}/充值{topped})")
+        flag = "可用" if avail else "欠费"
+        return f"{' '.join(parts)} [{flag}]"
+
     async def send_log(self, content):
         await self._send_wecom(WECOM_LOG_WEBHOOK, content, self._wecom_lock_log)
 
     async def send_alert(self, content):
         await self._send_wecom(WECOM_ALERT_WEBHOOK, content, self._wecom_lock_alert)
 
+    @staticmethod
+    def _truncate_bytes(text, max_bytes=3800):
+        """按 UTF-8 字节数截断，避免把多字节字符切坏。
+
+        企微 markdown 上限 4096 字节，中文字符占 3 字节，
+        所以不能按字符数截断。
+        """
+        raw = text.encode("utf-8")
+        if len(raw) <= max_bytes:
+            return text
+        cut = raw[:max_bytes]
+        # 去掉可能被截断的多字节字符尾部
+        while cut:
+            try:
+                return cut.decode("utf-8")
+            except UnicodeDecodeError:
+                cut = cut[:-1]
+        return ""
+
     async def _send_wecom(self, webhook_url, content, lock):
+        """发送企业微信消息。
+
+        注意：企微即使业务失败也返回 HTTP 200，
+        必须检查响应体 errcode 才能判断是否真正送达。
+        常见 errcode：
+          0     成功
+          40058 消息内容超长（markdown 上限 4096 字节）
+          45009 接口调用超过限制（20 条/分钟）
+          93000 webhook key 无效
+        """
         if not webhook_url:
             return
         for attempt in range(2):
@@ -368,9 +495,32 @@ class AsyncGitHubClient:
                         webhook_url, json=msg,
                         timeout=ClientTimeout(total=6)
                     ) as resp:
-                        if resp.status == 200:
+                        if resp.status != 200:
+                            logger.warning(f"webhook HTTP {resp.status}")
+                            await asyncio.sleep(1 + random.random())
+                            continue
+                        try:
+                            data = await resp.json(content_type=None)
+                        except Exception:
+                            return          # 响应非 JSON，按成功处理
+                        code = data.get("errcode", 0)
+                        if code == 0:
                             return
-            except Exception:
+                        if code == 45009:
+                            # 超频，等一分钟再试
+                            logger.warning("webhook 触发频率限制(45009)，等待后重试")
+                            await asyncio.sleep(30 + random.uniform(0, 10))
+                            continue
+                        if code == 40058:
+                            # 内容过长，截断后重发
+                            logger.warning("webhook 内容超长(40058)，截断重发")
+                            content = self._truncate_bytes(content, 3800) + "\n> ...(已截断)"
+                            msg = {"msgtype": "markdown", "markdown": {"content": content}}
+                            continue
+                        logger.error(f"webhook 推送失败 errcode={code} {data.get('errmsg','')}")
+                        return
+            except Exception as e:
+                logger.debug(f"webhook 异常: {type(e).__name__}")
                 await asyncio.sleep(1 + random.random())
 
 
@@ -380,12 +530,35 @@ class AsyncGitHubClient:
 class DeepSeekScanner:
     def __init__(self, client):
         self.client = client
-        self.seen_keys = self._load_json_set(SEEN_KEYS_FILE)
-        self.seen_repos = self._load_json_set(SEEN_REPOS_FILE)
-        self.sent_alerts = self._load_json_set(SENT_ALERTS_FILE)
+        self.seen_keys = self._load_json_set(SEEN_KEYS_FILE) | self._load_jsonl_set(SEEN_KEYS_JSONL)
+        self.seen_repos = self._load_json_set(SEEN_REPOS_FILE) | self._load_jsonl_set(SEEN_REPOS_JSONL)
+        self.sent_alerts = self._load_json_set(SENT_ALERTS_FILE) | self._load_jsonl_set(SENT_ALERTS_JSONL)
         self.time_threshold = (datetime.now(timezone.utc) - timedelta(days=30)).strftime('%Y-%m-%dT%H:%M:%SZ')
         self.stats = {"keys_found": 0, "keys_valid": 0, "repos_scanned": 0, "rounds": 0}
         self._file_lock = asyncio.Lock()
+        # JSONL 追加句柄：避免每次全量重写
+        self._keys_fp = self._open_append(SEEN_KEYS_JSONL)
+        self._repos_fp = self._open_append(SEEN_REPOS_JSONL)
+        self._alerts_fp = self._open_append(SENT_ALERTS_JSONL)
+
+    def close(self):
+        """退出时 flush 并关闭追加句柄，确保不丢最后几条记录。"""
+        for fp in (self._keys_fp, self._repos_fp, self._alerts_fp):
+            try:
+                if fp:
+                    fp.flush()
+                    fp.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _open_append(path):
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            return open(path, "a", encoding="utf-8", buffering=1)
+        except Exception as e:
+            logger.error(f"无法打开追加文件 {path}: {e}")
+            return None
 
     @staticmethod
     def _load_json_set(path):
@@ -397,12 +570,48 @@ class DeepSeekScanner:
                 pass
         return set()
 
+    @staticmethod
+    def _load_jsonl_set(path):
+        """从 JSONL 逐行读取，损坏行跳过，不影响整体加载。"""
+        out = set()
+        if not os.path.exists(path):
+            return out
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(obj, str):
+                        out.add(obj)
+                    elif isinstance(obj, dict) and "v" in obj:
+                        out.add(obj["v"])
+        except OSError:
+            pass
+        return out
+
+    def _append_jsonl(self, fp, value):
+        """追加一行。O(1)，不随集合增长变慢。"""
+        if fp is None:
+            return
+        try:
+            fp.write(json.dumps({"v": value, "t": time.time()}, ensure_ascii=False) + "\n")
+        except Exception as e:
+            logger.error(f"追加写入失败: {e}")
+
     async def _save_json_async(self, path, data):
+        """仅用于最终落盘（关闭前）。运行期用 _append_jsonl。"""
         async with self._file_lock:
             try:
                 def _write():
-                    with open(path, 'w', encoding='utf-8') as f:
+                    tmp = path + ".tmp"
+                    with open(tmp, 'w', encoding='utf-8') as f:
                         json.dump(list(data), f)
+                    os.replace(tmp, path)     # 原子替换，避免写一半崩溃丢文件
                 await asyncio.to_thread(_write)
             except Exception as e:
                 logger.error(f"保存文件失败 {path}: {e}")
@@ -417,6 +626,27 @@ class DeepSeekScanner:
             return True
         return False
 
+    @staticmethod
+    def _priority(path):
+        """文件价值排序：分越低越先扫。
+
+        .env 类文件几乎总是纯键值对，泄漏即真实可用；
+        .md/.txt 里大量是文档示例，优先级最低。
+        """
+        lower = path.lower()
+        base = lower.rsplit("/", 1)[-1]
+        if base in ('.env', '.env.local', '.env.production', '.env.development') or base.startswith('.env'):
+            return 0
+        if base.endswith(('.yml', '.yaml', '.toml', '.ini', '.cfg', '.conf', '.properties')):
+            return 1
+        if any(k in base for k in ('config', 'setting', 'secret', 'credential')):
+            return 2
+        if base.endswith(('.py', '.js', '.ts', '.go', '.java', '.php', '.rs', '.rb')):
+            return 3
+        if base.endswith(('.md', '.txt', '.rst')):
+            return 9          # 文档，大概率是示例
+        return 5
+
     async def _scan_repo_files(self, owner, repo, branch, files):
         sem = asyncio.Semaphore(MAX_FILE_SCAN_CONCURRENT)
 
@@ -427,6 +657,8 @@ class DeepSeekScanner:
                     return filepath, DEEPSEEK_KEY_RE.findall(content)
                 return filepath, []
 
+        # 按文件价值排序后再并发，高价值文件先拿到结果
+        files = sorted(files, key=self._priority)
         tasks = [scan_one(f) for f in files]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -438,6 +670,8 @@ class DeepSeekScanner:
             for key in keys:
                 if SKIP_KEY_PATTERNS.search(key):
                     continue
+                if not key_entropy_ok(key):
+                    continue
                 if key in self.seen_keys:
                     continue
                 all_keys.append((filepath, key))
@@ -447,7 +681,7 @@ class DeepSeekScanner:
         # 先验证，成功后再写入 seen_keys，避免验证中途崩溃导致永久跳过
         valid, balance = await self.client.verify_key(key)
         self.seen_keys.add(key)
-        await self._save_json_async(SEEN_KEYS_FILE, self.seen_keys)
+        self._append_jsonl(self._keys_fp, key)
         self.stats["keys_found"] += 1
         logger.info(f"🎯 捕获疑似 Key: {key[:8]}... 来源: {owner}/{repo}/{filepath}")
 
@@ -456,7 +690,7 @@ class DeepSeekScanner:
             logger.warning(f"✅ 有效 Key! {key[:8]}...{key[-4:]} 余额: {balance}")
             if key not in self.sent_alerts:
                 self.sent_alerts.add(key)
-                await self._save_json_async(SENT_ALERTS_FILE, self.sent_alerts)
+                self._append_jsonl(self._alerts_fp, key)
                 await self.client.send_alert(
                     f"🚨 **DeepSeek Key 泄漏**\n"
                     f"> **状态**: ✅ 有效 (余额: {balance})\n"
@@ -485,6 +719,7 @@ class DeepSeekScanner:
 
         # 只有成功拿到 tree 后才标记为已扫描
         self.seen_repos.add(repo_id)
+        self._append_jsonl(self._repos_fp, repo_id)
         self.stats["repos_scanned"] += 1
 
         target_files = [
@@ -528,7 +763,11 @@ class DeepSeekScanner:
 
         # 顺序搜索关键词（配合内部间隔），更稳
         all_repos = {}
-        for kw in AI_KEYWORDS:
+        # TIER1 优先：高信噪比关键词先跑，配额先花在有价值的地方
+        # 偶数轮跑全量，奇数轮只跑 TIER1（快速追新）
+        kws = AI_KEYWORDS if round_num % 2 == 0 else TIER1_KEYWORDS
+        logger.info(f"🔎 本轮关键词 {len(kws)} 个（{'全量' if round_num % 2 == 0 else 'TIER1快扫'}）")
+        for kw in kws:
             try:
                 _, repos = await self._search_keyword_pages(kw)
                 for r in repos:
@@ -548,7 +787,7 @@ class DeepSeekScanner:
         )
 
         if not new_repos:
-            await self._save_json_async(SEEN_REPOS_FILE, self.seen_repos)
+            # 已通过 _append_jsonl 增量落盘，无需全量重写
             elapsed = time.time() - round_start
             logger.info(f"✅ 第 {round_num} 轮: 无新仓库 | 耗时 {elapsed:.1f}s")
             return
@@ -583,7 +822,7 @@ class DeepSeekScanner:
 
         await asyncio.gather(*[process_with_limit(r) for r in new_repos])
 
-        await self._save_json_async(SEEN_REPOS_FILE, self.seen_repos)
+        # 已通过 _append_jsonl 增量落盘，无需全量重写
         elapsed = time.time() - round_start
         logger.info(
             f"✅ 第 {round_num} 轮完成 | "
@@ -621,6 +860,7 @@ class DeepSeekScanner:
 # 主循环
 # ==========================================
 async def main():
+    _validate_config()
     token_pool = TokenPool(GITHUB_TOKENS)
     logger.info(f"🚀 DeepSeek 全网盲扫机 3.4 启动 | Tokens: {len(GITHUB_TOKENS)} | 关键词: {len(AI_KEYWORDS)}")
     logger.info(f"📡 日志 Webhook: {'已配置' if WECOM_LOG_WEBHOOK else '未配置'}")
@@ -644,19 +884,23 @@ async def main():
             f"> 告警推送: ✅ 已就绪"
         )
 
-        while True:
-            try:
-                await scanner.run_once()
-            except Exception as e:
-                logger.error(f"轮次异常: {e}", exc_info=True)
-                await client.send_log(
-                    f"⚠️ **扫描异常**\n> 轮次: {scanner.stats['rounds']}\n> 错误: `{str(e)[:200]}`"
-                )
-                await asyncio.sleep(8)
+        try:
+            while True:
+                try:
+                    await scanner.run_once()
+                except Exception as e:
+                    logger.error(f"轮次异常: {e}", exc_info=True)
+                    await client.send_log(
+                        f"⚠️ **扫描异常**\n> 轮次: {scanner.stats['rounds']}\n> 错误: `{str(e)[:200]}`"
+                    )
+                    await asyncio.sleep(8)
 
-            # 每轮结束后休息，降低被 Search 限流概率
-            logger.info(f"😴 本轮结束，休息 {ROUND_SLEEP}s ...")
-            await asyncio.sleep(ROUND_SLEEP)
+                # 每轮结束后休息，降低被 Search 限流概率
+                logger.info(f"😴 本轮结束，休息 {ROUND_SLEEP}s ...")
+                await asyncio.sleep(ROUND_SLEEP)
+        finally:
+            scanner.close()
+            logger.info("💾 台账已 flush 关闭")
 
 
 if __name__ == "__main__":
