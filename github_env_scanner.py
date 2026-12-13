@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-DeepSeek API Key Leak Scanner — Async 3.4 (Rate-limit Sensitive)
+DeepSeek API Key Leak Scanner — Async 3.5
 全异步架构：并行关键词搜索 + 流式仓库扫描 + 智能令牌池 + 智能重试抖动 + 告警去重
 """
 import os
@@ -298,7 +298,7 @@ class AsyncGitHubClient:
             headers = {
                 "Authorization": f"token {token}",
                 "Accept": "application/vnd.github.v3.raw" if accept_raw else "application/vnd.github.v3+json",
-                "User-Agent": "DeepSeek-Scanner/3.4",
+                "User-Agent": "DeepSeek-Scanner/3.5",
             }
             try:
                 async with self._session.get(url, headers=headers) as resp:
@@ -862,7 +862,7 @@ class DeepSeekScanner:
 async def main():
     _validate_config()
     token_pool = TokenPool(GITHUB_TOKENS)
-    logger.info(f"🚀 DeepSeek 全网盲扫机 3.4 启动 | Tokens: {len(GITHUB_TOKENS)} | 关键词: {len(AI_KEYWORDS)}")
+    logger.info(f"🚀 DeepSeek 全网盲扫机 3.5 启动 | Tokens: {len(GITHUB_TOKENS)} | 关键词: {len(AI_KEYWORDS)}")
     logger.info(f"📡 日志 Webhook: {'已配置' if WECOM_LOG_WEBHOOK else '未配置'}")
     logger.info(f"🚨 告警 Webhook: {'已配置' if WECOM_ALERT_WEBHOOK else '未配置'}")
     logger.info(f"Token 初始状态: {token_pool.status_summary()}")
@@ -873,12 +873,12 @@ async def main():
         # 启动时先打一次 log，确认 webhook 和 token 可用
         ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         await client.send_log(
-            f"🔥 **DeepSeek 全网盲扫机 3.4 启动**\n"
+            f"🔥 **DeepSeek 全网盲扫机 3.5 启动**\n"
             f"> 启动时间: {ts}\n"
             f"> GitHub Tokens: **{len(GITHUB_TOKENS)}** 个\n"
             f"> 关键词矩阵: **{len(AI_KEYWORDS)}** 个\n"
             f"> 架构: asyncio + aiohttp 全异步\n"
-            f"> 改进: 更敏感限流 + 详细请求日志 + Search 间隔保护\n"
+            f"> 改动: raw CDN 拉取(零配额) + 余额解析修复 + 台账增量落盘\n"
             f"> 搜索范围: 低星(<20) + 最近30天更新\n"
             f"> 日志推送: ✅ 已就绪\n"
             f"> 告警推送: ✅ 已就绪"
