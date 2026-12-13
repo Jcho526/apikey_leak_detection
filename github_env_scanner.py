@@ -278,6 +278,7 @@ class AsyncGitHubClient:
         self._sem_verify = asyncio.Semaphore(MAX_KEY_VERIFY_CONCURRENT)
         self._wecom_lock_log = asyncio.Lock()
         self._wecom_lock_alert = asyncio.Lock()
+        self._webhook_block_until = 0.0    # 45009 熔断截止时间戳
         self._search_lock = asyncio.Lock()   # 额外保护 Search 请求间隔
 
     async def __aenter__(self):
@@ -496,6 +497,9 @@ class AsyncGitHubClient:
         """
         if not webhook_url:
             return
+        # 熔断：上次撞 45009 后 10 分钟内不再尝试，避免阻塞扫描
+        if time.time() < getattr(self, "_webhook_block_until", 0):
+            return
         for attempt in range(2):
             try:
                 msg = {"msgtype": "markdown", "markdown": {"content": content}}
@@ -516,10 +520,10 @@ class AsyncGitHubClient:
                         if code == 0:
                             return
                         if code == 45009:
-                            # 超频，等一分钟再试
-                            logger.warning("webhook 触发频率限制(45009)，等待后重试")
-                            await asyncio.sleep(30 + random.uniform(0, 10))
-                            continue
+                            # 超频：熔断一段时间，不阻塞扫描主流程
+                            self._webhook_block_until = time.time() + 600
+                            logger.warning("webhook 触发频率限制(45009)，熔断 10 分钟")
+                            return
                         if code == 40058:
                             # 内容过长，截断后重发
                             logger.warning("webhook 内容超长(40058)，截断重发")
