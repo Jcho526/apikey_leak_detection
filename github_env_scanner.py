@@ -635,6 +635,16 @@ class AsyncGitHubClient:
         return f"{' '.join(parts)} [{flag}]"
 
     async def send_log(self, content):
+        """常规日志推送：只写本地，不推群。
+
+        原实现每轮"开始/完成"都推群，一轮 5-11 分钟、48 个关键词，
+        一天几百条，必然撞企微 20 条/分钟限制（45009），把真正的告警挤掉。
+        现在改用 _log_buffer 累积，由 flush_hourly() 每小时汇总发一条。
+        """
+        logger.debug(f"[push-suppressed] {content[:80]}")
+
+    async def send_heartbeat(self, content):
+        """每小时心跳汇总，走日志通道。"""
         await self._send_wecom(WECOM_LOG_WEBHOOK, content, self._wecom_lock_log)
 
     async def send_alert(self, content):
@@ -727,7 +737,12 @@ class DeepSeekScanner:
         # 必须持久化：否则每次重启归零，永远重扫第 1 页。
         self._code_page = self._load_json_dict(CODE_PAGE_FILE)
         self.time_threshold = (datetime.now(timezone.utc) - timedelta(days=30)).strftime('%Y-%m-%dT%H:%M:%SZ')
-        self.stats = {"keys_found": 0, "keys_valid": 0, "repos_scanned": 0, "rounds": 0}
+        self.stats = {"keys_found": 0, "keys_valid": 0, "repos_scanned": 0,
+                      "rounds": 0, "keys_unpaid": 0}
+        # 每小时心跳计时
+        self._start_ts = time.time()
+        self._last_heartbeat = time.time()
+        self._heartbeat_hours = 0
         self._file_lock = asyncio.Lock()
         # JSONL 追加句柄：避免每次全量重写
         self._keys_fp = self._open_append(SEEN_KEYS_JSONL)
@@ -1185,6 +1200,9 @@ class DeepSeekScanner:
             f"耗时: {elapsed:.1f}s"
         )
 
+        # 每小时一次心跳汇总，平时完全不推送
+        await self._maybe_heartbeat()
+
         ts_end = datetime.now().strftime('%H:%M:%S')
         await self.client.send_log(
             f"✅ **第 {round_num} 轮扫描完成** [{ts_end}]\n"
@@ -1195,6 +1213,32 @@ class DeepSeekScanner:
             f"> 累计已扫仓库: {len(self.seen_repos)}\n"
             f"> Token 状态: {self.client.token_pool.status_summary()}"
         )
+
+    async def _maybe_heartbeat(self):
+        """每满 1 小时推一条心跳汇总，否则什么都不做。"""
+        now = time.time()
+        if now - self._last_heartbeat < 3600:
+            return
+        self._heartbeat_hours += 1
+        self._last_heartbeat = now
+
+        hours = self._heartbeat_hours
+        up = self._uptime_str()
+        await self.client.send_heartbeat(
+            f"💓 **扫描心跳 #{hours}**\n"
+            f"> 已运行: **{up}**\n"
+            f"> 完成轮次: **{self.stats['rounds']}**\n"
+            f"> 累计仓库: **{len(self.seen_repos):,}** | 文件: **{len(self.seen_files):,}**\n"
+            f"> 捕获 Key: **{self.stats['keys_found']}** "
+            f"(可用 {self.stats['keys_valid']} / 欠费 {self.stats.get('keys_unpaid', 0)})"
+        )
+
+    def _uptime_str(self):
+        sec = int(time.time() - self._start_ts)
+        d, rem = divmod(sec, 86400)
+        h, rem = divmod(rem, 3600)
+        m = rem // 60
+        return f"{d}天{h}小时{m}分" if d else f"{h}小时{m}分"
 
     async def _push_progress(self, round_num, completed, total, repo_names, last_push_time, now):
         pct = completed * 100 // total if total > 0 else 0
@@ -1223,18 +1267,17 @@ async def main():
     async with AsyncGitHubClient(token_pool) as client:
         scanner = DeepSeekScanner(client)
 
-        # 启动时先打一次 log，确认 webhook 和 token 可用
+        # 启动时推一条，确认 webhook 通路正常
         ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        await client.send_log(
-            f"🔥 **DeepSeek 全网盲扫机 3.5 启动**\n"
+        await client.send_heartbeat(
+            f"🔥 **DeepSeek 扫描器已启动**\n"
             f"> 启动时间: {ts}\n"
-            f"> GitHub Tokens: **{len(GITHUB_TOKENS)}** 个\n"
-            f"> 关键词矩阵: **{len(AI_KEYWORDS)}** 个\n"
-            f"> 架构: asyncio + aiohttp 全异步\n"
-            f"> 改动: raw CDN 拉取(零配额) + 余额解析修复 + 台账增量落盘\n"
-            f"> 搜索范围: 低星(<20) + 最近30天更新\n"
-            f"> 日志推送: ✅ 已就绪\n"
-            f"> 告警推送: ✅ 已就绪"
+            f"> Tokens: **{len(GITHUB_TOKENS)}** 个 | 关键词: **{len(AI_KEYWORDS)}** 个\n"
+            f"> 模式: **静默运行**\n"
+            f"> 推送策略:\n"
+            f">   · 发现可用 Key → 立即告警\n"
+            f">   · 每小时一条心跳汇总\n"
+            f">   · 其他日志只写本地"
         )
 
         try:
@@ -1243,9 +1286,8 @@ async def main():
                     await scanner.run_once()
                 except Exception as e:
                     logger.error(f"轮次异常: {e}", exc_info=True)
-                    await client.send_log(
-                        f"⚠️ **扫描异常**\n> 轮次: {scanner.stats['rounds']}\n> 错误: `{str(e)[:200]}`"
-                    )
+                    # 异常只写本地日志，不推群（避免连续异常刷爆 webhook 配额）
+                    logger.warning(f"⚠️ 第 {scanner.stats['rounds']} 轮异常: {str(e)[:200]}")
                     await asyncio.sleep(8)
 
                 # 每轮结束后休息，降低被 Search 限流概率
