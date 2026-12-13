@@ -210,6 +210,7 @@ SEEN_KEYS_JSONL = os.path.join(DATA_DIR, "seen_keys.jsonl")
 SEEN_REPOS_JSONL = os.path.join(DATA_DIR, "seen_repos.jsonl")
 SENT_ALERTS_JSONL = os.path.join(DATA_DIR, "sent_alerts.jsonl")
 SEEN_FILES_JSONL = os.path.join(DATA_DIR, "seen_files.jsonl")
+CODE_PAGE_FILE = os.path.join(DATA_DIR, "code_page.json")
 
 TARGET_EXTS = (
     '.py', '.js', '.json', '.env', '.yml', '.yaml', '.txt', '.ts',
@@ -699,8 +700,9 @@ class DeepSeekScanner:
         self.sent_alerts = self._load_json_set(SENT_ALERTS_FILE) | self._load_jsonl_set(SENT_ALERTS_JSONL)
         # 代码搜索的文件级去重（blob sha）
         self.seen_files = self._load_jsonl_set(SEEN_FILES_JSONL)
-        # 每个 pattern 的翻页游标，避免永远只扫前 100 条
-        self._code_page = {}
+        # 每个 pattern 的翻页游标，避免永远只扫前 100 条。
+        # 必须持久化：否则每次重启归零，永远重扫第 1 页。
+        self._code_page = self._load_json_dict(CODE_PAGE_FILE)
         self.time_threshold = (datetime.now(timezone.utc) - timedelta(days=30)).strftime('%Y-%m-%dT%H:%M:%SZ')
         self.stats = {"keys_found": 0, "keys_valid": 0, "repos_scanned": 0, "rounds": 0}
         self._file_lock = asyncio.Lock()
@@ -738,6 +740,26 @@ class DeepSeekScanner:
             except Exception:
                 pass
         return set()
+
+    @staticmethod
+    def _load_json_dict(path):
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                    return d if isinstance(d, dict) else {}
+            except Exception:
+                pass
+        return {}
+
+    def _save_code_page(self):
+        try:
+            tmp = CODE_PAGE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._code_page, f)
+            os.replace(tmp, CODE_PAGE_FILE)
+        except Exception as e:
+            logger.debug(f"保存翻页游标失败: {e}")
 
     @staticmethod
     def _load_jsonl_set(path):
@@ -973,6 +995,7 @@ class DeepSeekScanner:
         max_page = max(1, min((total + SEARCH_PER_PAGE - 1) // SEARCH_PER_PAGE, 10))
         # 到末页回绕到第 1 页，形成循环覆盖
         self._code_page[pattern] = page + 1 if page < max_page else 1
+        self._save_code_page()
         logger.info(f"    命中 {total} 条结果，本页 {len(items)} 个 (共 {max_page} 页)")
 
         found = []
