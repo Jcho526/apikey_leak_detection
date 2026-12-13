@@ -678,6 +678,8 @@ class DeepSeekScanner:
         self.sent_alerts = self._load_json_set(SENT_ALERTS_FILE) | self._load_jsonl_set(SENT_ALERTS_JSONL)
         # 代码搜索的文件级去重（blob sha）
         self.seen_files = self._load_jsonl_set(SEEN_FILES_JSONL)
+        # 每个 pattern 的翻页游标，避免永远只扫前 100 条
+        self._code_page = {}
         self.time_threshold = (datetime.now(timezone.utc) - timedelta(days=30)).strftime('%Y-%m-%dT%H:%M:%SZ')
         self.stats = {"keys_found": 0, "keys_valid": 0, "repos_scanned": 0, "rounds": 0}
         self._file_lock = asyncio.Lock()
@@ -931,9 +933,14 @@ class DeepSeekScanner:
         每轮轮换一个 pattern，避免一次打满 10/min 配额。
         """
         pattern = CODE_SEARCH_PATTERNS[self.stats["rounds"] % len(CODE_SEARCH_PATTERNS)]
-        logger.info(f"🔬 代码搜索: {pattern}")
+
+        # 每个 pattern 独立记页码，每轮往后翻一页。
+        # 原因：GitHub 结果顺序稳定，永远取 page=1 的话，
+        # 同一批 100 条会反复扫，剩下的一直扫不到（实测 631 条只覆盖前 100）。
+        page = self._code_page.get(pattern, 1)
+        logger.info(f"🔬 代码搜索: {pattern}  (page {page})")
         try:
-            data = await self.client.search_code(pattern, page=1)
+            data = await self.client.search_code(pattern, page=page)
         except Exception as e:
             logger.error(f"代码搜索异常: {e}")
             return []
@@ -942,7 +949,10 @@ class DeepSeekScanner:
 
         total = data.get("total_count", 0)
         items = data.get("items") or []
-        logger.info(f"    命中 {total} 条结果，取前 {len(items)} 个文件")
+        max_page = max(1, min((total + SEARCH_PER_PAGE - 1) // SEARCH_PER_PAGE, 10))
+        # 到末页回绕到第 1 页，形成循环覆盖
+        self._code_page[pattern] = page + 1 if page < max_page else 1
+        logger.info(f"    命中 {total} 条结果，本页 {len(items)} 个 (共 {max_page} 页)")
 
         found = []
         for it in items:
@@ -1026,6 +1036,8 @@ class DeepSeekScanner:
             if code_hits:
                 n = await self._scan_code_search_hits(code_hits)
                 logger.info(f"🔬 代码搜索扫描: {len(code_hits)} 文件, 新增 key {n} 个")
+            else:
+                logger.info("🔬 代码搜索: 本页无新文件（已扫过）")
         except Exception as e:
             logger.error(f"代码搜索流程异常: {e}")
 
