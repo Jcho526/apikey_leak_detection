@@ -415,9 +415,10 @@ class AsyncGitHubClient:
                     if status == 200:
                         self._ok_count = getattr(self, "_ok_count", 0) + 1
                         if self._ok_count % 100 == 0:
+                            skip = getattr(self, "_skip_count", 0)
                             logger.info(
-                                f"❤ 心跳: 已成功 {self._ok_count} 次请求, "
-                                f"remaining={remaining}")
+                                f"❤ 心跳: 成功 {self._ok_count} 次, "
+                                f"跳过 {skip} 次, remaining={remaining}")
                         else:
                             logger.debug(f"[200] remaining={remaining} | {short_url}")
                     else:
@@ -447,8 +448,12 @@ class AsyncGitHubClient:
                             continue
                         return None
 
-                    elif status == 404:
+                    elif status in (404, 409, 451):
+                        # 404 仓库已删/私密；409 空仓库（无 commit）；
+                        # 451 DMCA 下架。都是正常现象，不是错误，不打警告。
                         await self.token_pool.update(token, state, resp.headers, success=True)
+                        self._skip_count = getattr(self, "_skip_count", 0) + 1
+                        logger.debug(f"[{status}] 跳过 {short_url}")
                         return None
 
                     else:
