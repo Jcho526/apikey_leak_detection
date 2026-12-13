@@ -74,29 +74,64 @@ ROUND_SLEEP = 20
 MAX_FILE_SIZE = 500_000
 
 # ==========================================
-# 关键词矩阵
+# 关键词矩阵（带搜索档位）
 # ==========================================
-# 分两档：
-#   TIER1 高信噪比 —— 直接指向 deepseek 接入代码，仓库几乎必有配置
-#   TIER2 中长尾   —— AI 应用生态，命中概率低但总量大
+# 每个关键词配一个 (stars上限, 时间窗天数)。
 #
-# 注意：search/repositories 的 stars:<20 无法过滤"泛词"。
-# "agent"、"chat"、"genai" 这类词会捞出几十万无关仓库，
-# 每个都要 get_tree + 扫文件，配额全烧在噪音上。已剔除。
+# 为什么差异化配置：
+#   "deepseek" 这类泛词在 stars:<100 下能捞出几万仓库，
+#   绝大多数只是 README 提了一句，白烧 get_tree 配额；
+#   而 "DEEPSEEK_API_KEY" 这种精确词即使放宽到 100 也是高信噪比。
+#
+# 时间窗：
+#   泄漏 key 通常存活几天到几周，7 天窗口能优先覆盖新提交。
+#   30 天窗口用于兜底老仓库。
+#
+# 格式：keyword -> (max_stars, days)
+KEYWORD_PROFILES = {
+    # —— 精确词：可以放宽 star，信号强 ——
+    "DEEPSEEK_API_KEY":  (100, 7),
+    "DEEPSEEK_KEY":      (100, 7),
+    "deepseek_api":      (100, 7),
+    "sk-deepseek":       (100, 7),
+    # —— 专用词：中等宽度 ——
+    "deepseek-api":      (50, 14),
+    "deepseek-free-api": (50, 14),
+    "deepseek-r1":       (30, 14),
+    "deepseek-v3":       (30, 14),
+    "deepseek-chat":     (30, 14),
+    "deepseek-coder":    (30, 14),
+    # —— 泛词：保持窄，避免噪音 ——
+    "deepseek":          (20, 30),
+    # —— 生态词：更窄，长尾兜底 ——
+    "dify":              (20, 30),
+    "one-api":           (20, 30),
+    "fastgpt":           (20, 30),
+    "openai-compatible": (20, 30),
+    "llm-api":           (20, 30),
+    "langchain":         (10, 30),
+    "llamaindex":        (10, 30),
+    "rag-demo":          (10, 30),
+    "gpt-wrapper":       (10, 30),
+    "chatgpt-clone":     (10, 30),
+    "oneapi":            (20, 30),
+}
+
+# TIER1 = 精确词 + 专用词（高信噪比，快扫用）
 TIER1_KEYWORDS = [
-    "deepseek", "deepseek-api", "deepseek-r1", "deepseek-v3",
-    "deepseek-chat", "deepseek-coder", "deepseek-free-api",
-    "DEEPSEEK_API_KEY", "DEEPSEEK_KEY", "deepseek_api",
-    "sk-deepseek",
+    "DEEPSEEK_API_KEY", "DEEPSEEK_KEY", "deepseek_api", "sk-deepseek",
+    "deepseek-api", "deepseek-free-api", "deepseek-r1", "deepseek-v3",
+    "deepseek-chat", "deepseek-coder", "deepseek",
 ]
 
+# TIER2 = 生态词（长尾兜底）
 TIER2_KEYWORDS = [
     "dify", "one-api", "fastgpt", "openai-compatible",
     "llm-api", "langchain", "llamaindex", "rag-demo",
     "gpt-wrapper", "chatgpt-clone", "oneapi",
 ]
 
-AI_KEYWORDS = TIER1_KEYWORDS + TIER2_KEYWORDS
+AI_KEYWORDS = list(KEYWORD_PROFILES.keys())
 
 # ==========================================
 # 基础设施
@@ -362,8 +397,8 @@ class AsyncGitHubClient:
                 return None
         return None
 
-    async def search_repos(self, keyword, time_threshold, page=1):
-        query = f"{keyword} stars:<20 pushed:>{time_threshold}"
+    async def search_repos(self, keyword, time_threshold, page=1, max_stars=20):
+        query = f"{keyword} stars:<{max_stars} pushed:>{time_threshold}"
         url = (
             f"https://api.github.com/search/repositories"
             f"?q={quote(query)}&sort=updated&order=desc&per_page={SEARCH_PER_PAGE}&page={page}"
@@ -762,9 +797,14 @@ class DeepSeekScanner:
         return (full_name, len(found))
 
     async def _search_keyword_pages(self, keyword):
+        """按关键词档位搜索。每个关键词有独立的 star 上限和时间窗。"""
+        max_stars, days = KEYWORD_PROFILES.get(keyword, (20, 30))
+        threshold = (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
+            '%Y-%m-%dT%H:%M:%SZ')
         all_repos = []
         for page in range(1, MAX_SEARCH_PAGES + 1):
-            data = await self.client.search_repos(keyword, self.time_threshold, page)
+            data = await self.client.search_repos(
+                keyword, threshold, page, max_stars=max_stars)
             if data and "items" in data and data["items"]:
                 new_repos = [r for r in data["items"] if r["id"] not in self.seen_repos]
                 all_repos.extend(new_repos)
