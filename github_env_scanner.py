@@ -189,8 +189,10 @@ AI_KEYWORDS = list(KEYWORD_PROFILES.keys())
 # ==========================================
 # 基础设施
 # ==========================================
+# 日志级别可用 LOG_LEVEL 覆盖（DEBUG 时能看到每个 HTTP 请求）
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(
-    level=logging.INFO,
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
     format='%(asctime)s [%(levelname)s] %(message)s',
     stream=sys.stdout
 )
@@ -405,9 +407,21 @@ class AsyncGitHubClient:
                     reset = resp.headers.get("X-RateLimit-Reset", "?")
                     status = resp.status
 
-                    # 详细日志（关键！方便你观察限流）
+                    # 日志分级：
+                    #   200 正常请求 -> DEBUG（否则每扫一个仓库刷一行，业务日志全被淹）
+                    #   非 200      -> WARNING（限流/异常必须看见）
+                    #   每 100 次成功请求打一条 INFO 心跳，方便确认还活着
                     short_url = url.split("?")[0][-60:]
-                    logger.info(f"[{status}] remaining={remaining} | {short_url}")
+                    if status == 200:
+                        self._ok_count = getattr(self, "_ok_count", 0) + 1
+                        if self._ok_count % 100 == 0:
+                            logger.info(
+                                f"❤ 心跳: 已成功 {self._ok_count} 次请求, "
+                                f"remaining={remaining}")
+                        else:
+                            logger.debug(f"[200] remaining={remaining} | {short_url}")
+                    else:
+                        logger.warning(f"[{status}] remaining={remaining} | {short_url}")
 
                     if status == 200:
                         await self.token_pool.update(token, state, resp.headers, success=True, is_search=is_search)
