@@ -129,6 +129,12 @@ TARGET_EXTS = (
 
 DEEPSEEK_KEY_RE = re.compile(r'(?<![a-zA-Z0-9_-])(sk-[a-zA-Z0-9]{32,48})(?![a-zA-Z0-9_-])')
 SKIP_KEY_PATTERNS = re.compile(r'test|example|xxxx|1234|placeholder|your\.key|demo|sample', re.IGNORECASE)
+# 经典假 key 特征串：熵值可能很高（a1b2c3d4... 熵 3.84，接近真随机 3.91），
+# 单靠熵和关键词过滤不掉，必须按已知模式硬匹配
+FAKE_KEY_PATTERNS = re.compile(
+    r'(deadbeef|a1b2c3|123456789|abcdefgh|0123456|fedcba98|'
+    r'deadc0de|cafebabe|baadf00d|testtest|foobar|'
+    r'0{8,}|f{8,}|a{8,}|b{8,}|c{8,})', re.IGNORECASE)
 
 
 def key_entropy_ok(key: str, min_entropy: float = 2.8) -> bool:
@@ -675,15 +681,20 @@ class DeepSeekScanner:
                     continue
                 if not key_entropy_ok(key):
                     continue
+                if FAKE_KEY_PATTERNS.search(key):
+                    continue
+                # 原子占位：先判断再 add 存在并发窗口，
+                # 多个仓库同时命中同一 key 会重复验证（实测同一 key 被验 13 次）。
+                # 这里 add 之前没有 await，单线程事件循环内是原子的。
                 if key in self.seen_keys:
                     continue
+                self.seen_keys.add(key)
                 all_keys.append((filepath, key))
         return all_keys
 
     async def _verify_and_report(self, owner, repo, filepath, key):
-        # 先验证，成功后再写入 seen_keys，避免验证中途崩溃导致永久跳过
+        # seen_keys 已在提取阶段占位，这里只做验证与落盘
         valid, balance = await self.client.verify_key(key)
-        self.seen_keys.add(key)
         self._append_jsonl(self._keys_fp, key)
         self.stats["keys_found"] += 1
         logger.info(f"🎯 捕获疑似 Key: {key[:8]}... 来源: {owner}/{repo}/{filepath}")
