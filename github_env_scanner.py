@@ -136,18 +136,35 @@ KEYWORD_PROFILES = {
 
 # 服务端搜索直出关键词：不要仓库遍历，走 code search 直接找文件（B 方案用）
 # 这些 token 在源码里几乎只会出现在"配置了 key"的上下文
+# 注意：不加 filename/extension 过滤时，GitHub 按相关度排序，
+# README.md 会占据前 100 条（实测 100% 是文档），真配置文件排不上。
+# 所以每条 pattern 都必须带文件类型约束。
 CODE_SEARCH_PATTERNS = [
-    # 精确的 key 赋值形态，命中即有真 key 的可能
-    '"DEEPSEEK_API_KEY=sk-"',
-    '"DEEPSEEK_API_KEY" "sk-"',
-    '"api.deepseek.com" "sk-"',
-    '"base_url" "api.deepseek.com" "api_key"',
-    '"deepseek" "api_key" "sk-" filename:.env',
-    '"deepseek" "sk-" extension:env',
-    '"DEEPSEEK_KEY=sk-"',
-    '"sk-" "deepseek" language:Python',
-    '"sk-" "deepseek" language:JavaScript',
-    '"sk-" "deepseek" language:TypeScript',
+    # —— 配置文件直出（最高优先级）——
+    'DEEPSEEK_API_KEY sk- filename:.env',
+    'DEEPSEEK_KEY sk- filename:.env',
+    'api.deepseek.com sk- extension:env',
+    'DEEPSEEK_API_KEY sk- extension:yml',
+    'DEEPSEEK_API_KEY sk- extension:yaml',
+    'DEEPSEEK_API_KEY sk- extension:json',
+    'deepseek api_key sk- filename:config',
+    'api.deepseek.com sk- extension:toml',
+    'api.deepseek.com sk- extension:ini',
+    # —— 源码里的硬编码（次优先）——
+    '"api.deepseek.com" "sk-" language:Python',
+    '"api.deepseek.com" "sk-" language:JavaScript',
+    '"api.deepseek.com" "sk-" language:TypeScript',
+    '"api.deepseek.com" "sk-" language:Java',
+    '"api.deepseek.com" "sk-" language:Go',
+    '"api.deepseek.com" "sk-" language:PHP',
+    '"sk-" "deepseek" language:Java',
+    '"sk-" "deepseek" language:Go',
+    '"api.deepseek.com" "sk-" language:Shell',
+    # —— 其他配置文件扩展名 ——
+    'DEEPSEEK_API_KEY sk- extension:properties',
+    'DEEPSEEK_API_KEY sk- extension:cfg',
+    'api.deepseek.com sk- extension:conf',
+    'DEEPSEEK_API_KEY sk- filename:.env.local',
 ]
 
 # TIER1 = 精确词 + 专用词（高信噪比，快扫用）
@@ -936,6 +953,15 @@ class DeepSeekScanner:
                     if content:
                         return h, content
                 return h, None
+
+        # 模板/示例文件直接跳过：filename:.env 是前缀匹配，
+        # 会命中 .env.example / .env_example / .env.template，这些里面全是占位符
+        EXAMPLE_FILE = re.compile(
+            r'(\.example$|\.sample$|\.template$|\.dist$|_example$|example\.|'
+            r'sample\.|template\.|/example/|/sample/|/demo/|/tests?/|'
+            r'\btest_|_test_|\btests?\b)',
+            re.IGNORECASE)
+        hits = [h for h in hits if not EXAMPLE_FILE.search(h["path"])]
 
         results = await asyncio.gather(*[one(h) for h in hits], return_exceptions=True)
         n_keys = 0
