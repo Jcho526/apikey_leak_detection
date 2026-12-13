@@ -3,19 +3,41 @@ version: "3.8"
 services:
   deepseek-scanner:
     build: .
+    image: deepseek-scanner:3.5
     container_name: deepseek-scanner
-    restart: always
+    restart: unless-stopped
+
+    # 凭证从 .env 读取，不要写死在这里
+    # 参考 .env.example 创建：cp .env.example .env && vi .env
+    env_file:
+      - .env
+
+    environment:
+      - PYTHONUNBUFFERED=1
+
     volumes:
       # 持久化去重台账，重启/更新容器不会丢历史
       - ./data:/data
-    env_file:
-      # 凭证从 .env 读取，不要写死在这里
-      # 参考 .env.example 创建 .env
-      - .env
-    environment:
-      - PYTHONUNBUFFERED=1
+
+    # 只出站，不监听任何端口
+    # 扫描器不需要被外部访问，不映射端口等于多一层防护
+
+    # 资源限制：防止异常情况吃满服务器
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "1.5"
+
     logging:
       driver: "json-file"
       options:
         max-size: "20m"
         max-file: "3"
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sys; sys.exit(0 if os.access('/data', os.W_OK) else 1)"]
+      interval: 5m
+      timeout: 10s
+      start_period: 2m
+      retries: 3
