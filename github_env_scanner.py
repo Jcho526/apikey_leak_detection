@@ -62,6 +62,8 @@ MAX_SEARCH_PAGES = 4               # 适当减少页数
 
 # 关键词之间主动间隔（秒），进一步保护 Search 配额
 KEYWORD_SEARCH_INTERVAL = 1.8
+REPO_SEARCH_RPM = 28       # repositories 搜索：30/min，留余量
+CODE_SEARCH_RPM = 9        # code 搜索：10/min，留余量
 # 代码搜索 10 次/分钟上限，留余量
 CODE_SEARCH_INTERVAL = 6.5
 
@@ -277,6 +279,38 @@ def key_entropy_ok(key: str, min_entropy: float = 2.8) -> bool:
 
 
 # ==========================================
+# Per-token 限速器
+# ==========================================
+class PerTokenLimiter:
+    """每个 token 独立的滑动窗口限速。
+
+    为什么不能用全局锁：GitHub 配额按账号算，N 个账号就是 N 倍配额。
+    全局锁会把所有 token 串成一队，等于只用了 1 个账号的配额
+    （实测 T1:3 / T2:4989，T2 完全闲置）。
+
+    每个 token 各自限速，才能真正并行。
+    """
+    def __init__(self, rpm: int):
+        self.rpm = rpm
+        self.window = 60.0
+        self._hits = {}         # token -> [timestamps]
+        self._lock = asyncio.Lock()
+
+    async def acquire(self, token: str):
+        while True:
+            async with self._lock:
+                now = time.time()
+                hits = self._hits.setdefault(token, [])
+                # 清掉窗口外的
+                hits[:] = [t for t in hits if now - t < self.window]
+                if len(hits) < self.rpm:
+                    hits.append(now)
+                    return
+                sleep_for = self.window - (now - hits[0]) + random.uniform(0.05, 0.3)
+            await asyncio.sleep(max(sleep_for, 0.05))
+
+
+# ==========================================
 # 智能令牌池（更敏感的限流感知）
 # ==========================================
 class TokenPool:
@@ -294,6 +328,7 @@ class TokenPool:
             for t in tokens
         }
         self._lock = asyncio.Lock()
+        self._rr = 0            # round-robin 计数器
 
     def status_summary(self):
         now = time.time()
@@ -326,9 +361,13 @@ class TokenPool:
                     candidates.append((state["remaining"], token, state))
 
                 if candidates:
-                    # 优先选 remaining 最多的
-                    candidates.sort(reverse=True)
-                    _, token, state = candidates[0]
+                    # 轮询而非按 remaining 排序：
+                    # 按 remaining 排序会导致并发时多个协程读到同一个值，
+                    # 全部选中同一个 token，另一个永远闲置（实测 T1:3 / T2:4989）。
+                    # 用单调递增计数器做 round-robin，保证均匀分摊。
+                    idx = self._rr % len(candidates)
+                    self._rr += 1
+                    remaining_cnt, token, state = candidates[idx]
                     state["last_used"] = now
                     return token, state
 
@@ -398,7 +437,11 @@ class AsyncGitHubClient:
         self._wecom_lock_log = asyncio.Lock()
         self._wecom_lock_alert = asyncio.Lock()
         self._webhook_block_until = 0.0    # 45009 熔断截止时间戳
-        self._search_lock = asyncio.Lock()   # 额外保护 Search 请求间隔
+        self._search_lock = asyncio.Lock()   # 保留：用于极少数需要全局串行的场景
+        # 每个 token 独立限速：GitHub 搜索 30次/分钟（repositories）
+        self._repo_limiter = PerTokenLimiter(REPO_SEARCH_RPM)
+        # 代码搜索 10次/分钟
+        self._code_limiter = PerTokenLimiter(CODE_SEARCH_RPM)
 
     async def __aenter__(self):
         connector = TCPConnector(
@@ -420,10 +463,15 @@ class AsyncGitHubClient:
         if self._session:
             await self._session.close()
 
-    async def _request(self, url, accept_raw=False, is_search=False):
+    async def _request(self, url, accept_raw=False, is_search=False,
+                       pinned_token=None):
         max_attempts = 4
         for attempt in range(max_attempts):
-            token, state = await self.token_pool.acquire(prefer_search=is_search)
+            if pinned_token:
+                token = pinned_token
+                state = self.token_pool._pool[token]
+            else:
+                token, state = await self.token_pool.acquire(prefer_search=is_search)
             headers = {
                 "Authorization": f"token {token}",
                 "Accept": "application/vnd.github.v3.raw" if accept_raw else "application/vnd.github.v3+json",
@@ -506,12 +554,11 @@ class AsyncGitHubClient:
             f"https://api.github.com/search/repositories"
             f"?q={quote(query)}&sort=updated&order=desc&per_page={SEARCH_PER_PAGE}&page={page}"
         )
+        # 拿一个 token，按该 token 自己的配额限速
+        token, _ = await self.token_pool.acquire(prefer_search=True)
+        await self._repo_limiter.acquire(token)
         async with self._sem_search:
-            # 额外串行间隔，进一步保护 Search 配额
-            async with self._search_lock:
-                result = await self._request(url, is_search=True)
-                await asyncio.sleep(KEYWORD_SEARCH_INTERVAL + random.uniform(0.1, 0.4))
-                return result
+            return await self._request(url, is_search=True, pinned_token=token)
 
     async def search_code(self, query, page=1):
         """GitHub 代码搜索（B 方案）。
@@ -528,12 +575,10 @@ class AsyncGitHubClient:
             f"https://api.github.com/search/code"
             f"?q={quote(query)}&per_page={SEARCH_PER_PAGE}&page={page}"
         )
+        token, _ = await self.token_pool.acquire(prefer_search=True)
+        await self._code_limiter.acquire(token)
         async with self._sem_search:
-            async with self._search_lock:
-                result = await self._request(url, is_search=True)
-                # 代码搜索配额更紧张，间隔拉长
-                await asyncio.sleep(CODE_SEARCH_INTERVAL + random.uniform(0.2, 0.6))
-                return result
+            return await self._request(url, is_search=True, pinned_token=token)
 
     async def get_tree(self, owner, repo, branch):
         url = f"https://api.github.com/repos/{owner}/{repo}/git/trees/{branch}?recursive=1"
