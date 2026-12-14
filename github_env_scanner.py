@@ -323,7 +323,7 @@ class TokenPool:
                 "locked_until": 0,
                 "last_used": 0,
                 "invalid": False,
-                "search_remaining": 30,   # Search API 独立配额（粗略跟踪）
+                "search_remaining": 30,   # search 配额（30/min 的窗口剩余）
             }
             for t in tokens
         }
@@ -342,7 +342,10 @@ class TokenPool:
             elif s["remaining"] <= 0 and now < s["reset_at"]:
                 parts.append(f"T{i+1}:耗尽")
             else:
-                parts.append(f"T{i+1}:{s['remaining']}")
+                # 分开显示 core 与 search：两个配额池独立，混在一起看会误判
+                core = s.get("remaining", 0)
+                sch = s.get("search_remaining", 0)
+                parts.append(f"T{i+1}:core={core} search={sch}")
         return " | ".join(parts)
 
     async def acquire(self, prefer_search=False):
@@ -386,24 +389,31 @@ class TokenPool:
             await asyncio.sleep(wait)
 
     async def update(self, token, state, headers, success=True, is_search=False):
+        """按 X-RateLimit-Resource 分别记录配额。
+
+        GitHub 的搜索请求和普通请求用不同的配额池，但响应头字段名相同。
+        早期实现把两者都写进 state["remaining"]，导致 search 的 30 覆盖了 core 的 5000，
+        状态显示 T1:3525 这种误导性数字，也让"配额是否耗尽"的判断失准。
+        """
         async with self._lock:
+            resource = (headers.get("X-RateLimit-Resource") or
+                        ("search" if is_search else "core")).lower()
             remaining = headers.get("X-RateLimit-Remaining")
             reset_at = headers.get("X-RateLimit-Reset")
+
+            key = "search_remaining" if resource.startswith("search") else "remaining"
+            reset_key = "search_reset_at" if resource.startswith("search") else "reset_at"
+
             if remaining is not None:
                 try:
-                    state["remaining"] = int(remaining)
+                    state[key] = int(remaining)
                 except ValueError:
                     pass
             if reset_at is not None:
                 try:
-                    state["reset_at"] = int(reset_at)
+                    state[reset_key] = int(reset_at)
                 except ValueError:
                     pass
-
-            # 粗略跟踪 Search 配额（GitHub 不单独返回 Search remaining，这里用 Core 做参考）
-            if is_search and success and state["remaining"] > 0:
-                # 实际 Search 有独立更严的限制，这里只做辅助
-                pass
 
     async def mark_rate_limited(self, token, state, retry_after=None, is_search=False):
         async with self._lock:
